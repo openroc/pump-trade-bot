@@ -1,0 +1,21 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+
+# local runtime state (ledger, keystores, logs)
+.pumpbot/
+*.keystore.json
+
+# secrets
+.env
+.env.*
+
+# packaged archive
+pumpbot.zip
+
+# editor / OS
+.DS_Store
+Thumbs.db
+*.log
