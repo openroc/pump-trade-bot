@@ -83,6 +83,12 @@ export interface SwapParams {
   priorityFee?: PriorityFeeHint;
   /** Deadline for the intent; expired intents are never submitted. */
   deadlineTs?: number;
+  /**
+   * True when the intent must not broadcast anything. Adapters use it to skip
+   * on-chain preparatory steps (e.g. ERC-20 approvals) that cannot be
+   * simulated away.
+   */
+  dryRun?: boolean;
 }
 
 export interface PriorityFeeHint {
@@ -118,7 +124,14 @@ export type IntentStatus =
   | 'confirmed'
   | 'failed'
   | 'skipped-duplicate'
-  | 'blocked';
+  | 'blocked'
+  /** Dry-run simulation: nothing was broadcast. */
+  | 'dry-run'
+  /**
+   * The transaction may or may not have landed and the fill state could not
+   * be established. The intent needs a manual on-chain review.
+   */
+  | 'unknown';
 
 export interface TradeIntent {
   /** Deterministic idempotency key. */

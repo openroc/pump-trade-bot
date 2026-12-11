@@ -4,6 +4,10 @@
  *
  *   pumpbot buy <mint> [amount] [--chain bsc] [--slippage 500] [--live]
  *   pumpbot sell <mint> [tokenAmount]
+ *   pumpbot scan [--chain solana] [--limit 20] [--json]
+ *                               # recent tokens + entry-filter verdict
+ *   pumpbot manage [--take-profit 3000] [--stop-loss 2000] [--token <mint>] [--live]
+ *                               # take-profit / stop-loss exits derived from the ledger
  *   pumpbot                     # interactive: paste an address, it buys with presets
  *   pumpbot status              # recent intents from the ledger
  *   pumpbot wallet              # addresses and balances
@@ -14,12 +18,17 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { Connection } from '@solana/web3.js';
 import { Keypair } from '@solana/web3.js';
 import { Wallet } from 'ethers';
 import { loadConfig, type BotConfig } from './config.js';
 import { Logger } from './logger.js';
 import { Ledger } from './db.js';
 import { TradeRouter } from './engine/router.js';
+import { PositionManager } from './engine/manage.js';
+import { EntryFilter, Scanner, type CandidateReport } from './engine/scan.js';
+import { DexScreenerClient } from './chains/market/marketData.js';
+import { ChainHolderAnalyzer, SolanaHolderSource } from './chains/market/holders.js';
 import { encryptSecret } from './security/keystore.js';
 import { base58Encode, base58Decode } from './util/base58.js';
 import { formatUnits } from './util/decimal.js';
@@ -102,12 +111,19 @@ async function main(): Promise<void> {
   });
   logger.setLevel(config.logLevel);
 
-  const ledger = new Ledger(resolve(config.ledgerPath));
+  const ledger = new Ledger(resolve(config.ledgerPath), { namespace: config.ledgerNamespace });
+  const market = new DexScreenerClient({
+    baseUrl: config.market.apiUrl,
+    references: config.market.nativeReferences,
+  });
+  const holders = buildHolderAnalyzer(config);
   const router = new TradeRouter({
     config,
     ledger,
     logger,
     promptPassword: () => promptSecret('Keystore password: '),
+    market,
+    holders,
   });
 
   try {
@@ -120,12 +136,30 @@ async function main(): Promise<void> {
           process.exitCode = 1;
           return;
         }
-        const amountNative = args.positional[1];
+        // For a buy the positional amount is native value (SOL/BNB/...);
+        // for a sell it is the token amount.
+        const amount = args.positional[1];
+        if (args.command === 'sell' && !amount && !args.flags['all']) {
+          console.error(
+            'usage: pumpbot sell <address> <tokenAmount> | pumpbot sell <address> --all',
+          );
+          process.exitCode = 1;
+          return;
+        }
+        const decimalsFlag =
+          typeof args.flags['decimals'] === 'string' ? Number(args.flags['decimals']) : undefined;
+        if (decimalsFlag !== undefined && !Number.isInteger(decimalsFlag)) {
+          console.error(`--decimals must be an integer: ${args.flags['decimals']}`);
+          process.exitCode = 1;
+          return;
+        }
         const result = await router.trade(
           {
             address,
             side: args.command,
-            amountNative,
+            amountNative: amount,
+            sellAll: args.command === 'sell' && !!args.flags['all'],
+            tokenDecimals: decimalsFlag,
             chain: typeof args.flags['chain'] === 'string' ? (args.flags['chain'] as string) : undefined,
             slippageBps:
               typeof args.flags['slippage'] === 'string' ? Number(args.flags['slippage']) : undefined,
@@ -164,6 +198,85 @@ async function main(): Promise<void> {
       }
       case 'config': {
         console.log(JSON.stringify(redactConfig(config), null, 2));
+        break;
+      }
+      case 'scan': {
+        const chain = typeof args.flags['chain'] === 'string' ? (args.flags['chain'] as string) : 'solana';
+        const limit = Number(args.flags['limit'] ?? 20);
+        const filter = new EntryFilter({
+          market,
+          holders,
+          logger,
+          filters: {
+            minLiquidityUsd: config.policy.minLiquidityUsd,
+            maxTopHolderBps: config.policy.maxTopHolderBps,
+            maxDevWalletBps: config.policy.maxDevWalletBps,
+            minPairAgeMinutes: config.policy.minPairAgeMinutes,
+            maxPairAgeMinutes: config.policy.maxPairAgeMinutes,
+          },
+        });
+        const scanner = new Scanner({ market, filter, logger });
+        const reports = await scanner.scan(chain, limit);
+        if (args.flags['json']) {
+          console.log(JSON.stringify(reports, null, 2));
+          break;
+        }
+        printScan(reports);
+        break;
+      }
+      case 'manage': {
+        const takeProfitBps =
+          typeof args.flags['take-profit'] === 'string'
+            ? Number(args.flags['take-profit'])
+            : config.defaults.takeProfitBps;
+        const stopLossBps =
+          typeof args.flags['stop-loss'] === 'string'
+            ? Number(args.flags['stop-loss'])
+            : config.defaults.stopLossBps;
+        if (!Number.isInteger(takeProfitBps) || takeProfitBps < 0) {
+          console.error(`--take-profit must be a non-negative integer: ${args.flags['take-profit']}`);
+          process.exitCode = 1;
+          return;
+        }
+        if (!Number.isInteger(stopLossBps) || stopLossBps < 0) {
+          console.error(`--stop-loss must be a non-negative integer: ${args.flags['stop-loss']}`);
+          process.exitCode = 1;
+          return;
+        }
+        const manager = new PositionManager({
+          ledger,
+          market,
+          router,
+          logger,
+          takeProfitBps,
+          stopLossBps,
+        });
+        const dryRun = !args.flags['live'];
+        const outcome = await manager.run({
+          dryRun,
+          force: !!args.flags['force'],
+          token: typeof args.flags['token'] === 'string' ? (args.flags['token'] as string) : undefined,
+        });
+        if (args.flags['json']) {
+          console.log(
+            JSON.stringify(
+              {
+                dryRun,
+                reports: outcome.reports,
+                results: outcome.results.map((r) => ({
+                  ok: r.ok,
+                  status: r.intent.status,
+                  txSignature: r.intent.txSignature,
+                  error: r.error,
+                })),
+              },
+              null,
+              2,
+            ),
+          );
+          break;
+        }
+        printManage(outcome, dryRun);
         break;
       }
       case 'interactive':
@@ -224,6 +337,58 @@ function printResult(result: Awaited<ReturnType<TradeRouter['trade']>>): void {
   } else {
     console.log(`FAILED ${result.intent.status}: ${result.error ?? 'unknown error'}`);
   }
+}
+
+function buildHolderAnalyzer(config: BotConfig): ChainHolderAnalyzer {
+  // The holder source talks to a plain Solana RPC connection. It is a read
+  // only consumer, so it does not need the wallet.
+  const rpc = config.solana.rpcUrls[0];
+  const connection = new Connection(rpc, config.solana.commitment);
+  return new ChainHolderAnalyzer({ solana: new SolanaHolderSource(connection) });
+}
+
+function printScan(reports: CandidateReport[]): void {
+  if (!reports.length) {
+    console.log('no candidates found');
+    return;
+  }
+  console.log('token                                   price(USD)   liquidity    age      checks');
+  for (const r of reports) {
+    const price = r.metrics?.priceUsd !== undefined ? `$${r.metrics.priceUsd.toPrecision(4)}` : '?';
+    const liq = r.metrics?.liquidityUsd !== undefined ? `$${Math.round(r.metrics.liquidityUsd)}` : '?';
+    const age = r.metrics?.ageMinutes !== undefined ? `${r.metrics.ageMinutes.toFixed(1)}m` : '?';
+    const checks = r.checks.length
+      ? r.checks.map((c) => `${c.name}=${c.status}`).join(' ')
+      : 'no checks active';
+    console.log(
+      `${r.address.padEnd(38)} ${price.padEnd(11)} ${liq.padEnd(12)} ${age.padEnd(8)} ${checks}`,
+    );
+  }
+  const passed = reports.filter((r) => r.passed).length;
+  console.log(`\n${passed}/${reports.length} candidates passed the entry filters`);
+}
+
+function printManage(
+  outcome: { reports: import('./engine/manage.js').PositionReport[]; results: import('./types.js').ExecutionResult[] },
+  dryRun: boolean,
+): void {
+  if (!outcome.reports.length) {
+    console.log('no open positions in the ledger');
+    return;
+  }
+  console.log('token                                   amount        pnl      action');
+  for (const r of outcome.reports) {
+    const pnl = r.pnlBps !== undefined ? `${(r.pnlBps / 100).toFixed(2)}%` : '?';
+    console.log(`${r.token.padEnd(38)} ${r.tokenAmount.toString().padEnd(12)} ${pnl.padEnd(8)} ${r.action}`);
+  }
+  for (const result of outcome.results) {
+    console.log(
+      `  sell ${result.intent.token.address}: ${result.ok ? result.intent.status : 'failed'}` +
+        (result.intent.txSignature ? ` tx=${result.intent.txSignature}` : '') +
+        (result.error ? ` error=${result.error}` : ''),
+    );
+  }
+  if (dryRun) console.log('\n(dry run — no sell was broadcast; pass --live to execute)');
 }
 
 function redactConfig(config: BotConfig): unknown {

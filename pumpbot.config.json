@@ -53,6 +53,10 @@
     "retryDelayMs": 400,
     "duplicateWindowMs": 60000,
     "confirmTimeoutMs": 60000,
+    "intentDeadlineMs": 120000,
+    "staleIntentMs": 600000,
+    "takeProfitBps": 0,
+    "stopLossBps": 0,
     "solanaComputeUnitPriceMicroLamports": 100000,
     "evmMaxPriorityFeeGwei": "0.5",
     "evmGasMultiplier": 1.3,
@@ -62,10 +66,20 @@
   "policy": {
     "maxBuyPerTokenNative": "1",
     "minLiquidityUsd": 0,
+    "maxTopHolderBps": 0,
+    "maxDevWalletBps": 0,
+    "minPairAgeMinutes": 0,
+    "maxPairAgeMinutes": 0,
     "allowMints": [],
     "denyMints": [],
     "maxOpenIntents": 1
   },
 
-  "ledgerPath": ".pumpbot/ledger.db"
+  "market": {
+    "apiUrl": "https://api.dexscreener.com",
+    "apiKeyEnv": "PUMPBOT_MARKET_API_KEY"
+  },
+
+  "ledgerPath": ".pumpbot/ledger.db",
+  "ledgerNamespace": "default"
 }

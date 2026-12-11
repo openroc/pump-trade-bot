@@ -60,6 +60,10 @@ export interface DefaultsConfig {
   duplicateWindowMs: number;
   /** How long to wait for confirmation before giving up. */
   confirmTimeoutMs: number;
+  /** Validity window of a single attempt, in ms (refreshed before every attempt). */
+  intentDeadlineMs: number;
+  /** After how long an untouched intent is treated as abandoned, in ms. */
+  staleIntentMs: number;
   /** Solana compute unit price in micro-lamports per CU. */
   solanaComputeUnitPriceMicroLamports?: number;
   /** EVM EIP-1559 max priority fee, in gwei (decimal string). */
@@ -70,6 +74,16 @@ export interface DefaultsConfig {
   evmGasMultiplier: number;
   /** Jupiter API key (optional, raises rate limits). */
   jupiterApiKeyEnv?: string;
+  /**
+   * Take-profit threshold in bps for the `manage` command
+   * (3000 = sell at +30 %). 0 disables it.
+   */
+  takeProfitBps: number;
+  /**
+   * Stop-loss threshold in bps for the `manage` command
+   * (2000 = sell at -20 %). 0 disables it.
+   */
+  stopLossBps: number;
 }
 
 export interface PolicyConfig {
@@ -77,12 +91,38 @@ export interface PolicyConfig {
   maxBuyPerTokenNative: string;
   /** Minimum quoted liquidity in USD (0 disables the check). */
   minLiquidityUsd: number;
+  /**
+   * Largest share of the supply a single wallet may hold, in bps
+   * (0 disables the check).
+   */
+  maxTopHolderBps: number;
+  /**
+   * Largest share of the supply the developer / creator wallet may hold, in
+   * bps (0 disables the check).
+   */
+  maxDevWalletBps: number;
+  /** Skip pools younger than this many minutes (0 disables the check). */
+  minPairAgeMinutes: number;
+  /** Skip pools older than this many minutes (0 disables the check). */
+  maxPairAgeMinutes: number;
   /** Only these mints are tradeable (empty = all allowed). */
   allowMints: string[];
   /** These mints are never traded. */
   denyMints: string[];
   /** Max concurrent open intents per token. */
   maxOpenIntents: number;
+}
+
+export interface MarketConfig {
+  /** Base url of the market data API (DexScreener compatible). */
+  apiUrl: string;
+  /** Env var holding an API key for the market data API (optional). */
+  apiKeyEnv?: string;
+  /**
+   * Reference tokens used to price the native coin in USD, per chain.
+   * `{ base: wrapped native, quote: stablecoin }`.
+   */
+  nativeReferences?: Record<string, { base: string; quote: string }>;
 }
 
 export interface BotConfig {
@@ -100,6 +140,14 @@ export interface BotConfig {
   policy: PolicyConfig;
   /** Where the execution ledger lives. */
   ledgerPath: string;
+  /**
+   * Namespace inside the ledger. Two bot instances that share a ledger file
+   * but run different strategies must use different namespaces, otherwise they
+   * see each other's intents and block each other's trades.
+   */
+  ledgerNamespace: string;
+  /** Market data source used for discovery, liquidity and price. */
+  market: MarketConfig;
 }
 
 export const DEFAULT_CONFIG_PATH = 'pumpbot.config.json';
@@ -123,19 +171,32 @@ export function defaultConfig(): BotConfig {
       retryDelayMs: 400,
       duplicateWindowMs: 60_000,
       confirmTimeoutMs: 60_000,
+      intentDeadlineMs: 120_000,
+      staleIntentMs: 600_000,
       solanaComputeUnitPriceMicroLamports: 100_000,
       evmMaxPriorityFeeGwei: '0.5',
       evmGasMultiplier: 1.3,
       jupiterApiKeyEnv: 'JUPITER_API_KEY',
+      takeProfitBps: 0,
+      stopLossBps: 0,
     },
     policy: {
       maxBuyPerTokenNative: '1',
       minLiquidityUsd: 0,
+      maxTopHolderBps: 0,
+      maxDevWalletBps: 0,
+      minPairAgeMinutes: 0,
+      maxPairAgeMinutes: 0,
       allowMints: [],
       denyMints: [],
       maxOpenIntents: 1,
     },
     ledgerPath: '.pumpbot/ledger.db',
+    ledgerNamespace: 'default',
+    market: {
+      apiUrl: 'https://api.dexscreener.com',
+      apiKeyEnv: 'PUMPBOT_MARKET_API_KEY',
+    },
   };
 }
 
@@ -169,6 +230,9 @@ export function applyEnv(cfg: BotConfig, env: NodeJS.ProcessEnv): void {
   if (env.PUMPBOT_LOG_LEVEL) cfg.logLevel = env.PUMPBOT_LOG_LEVEL as LogLevel;
   if (env.PUMPBOT_DEFAULT_EVM_CHAIN) cfg.defaultEvmChain = env.PUMPBOT_DEFAULT_EVM_CHAIN as EvmChainKey;
   if (env.PUMPBOT_LEDGER) cfg.ledgerPath = env.PUMPBOT_LEDGER;
+  if (env.PUMPBOT_LEDGER_NS) cfg.ledgerNamespace = env.PUMPBOT_LEDGER_NS;
+  if (env.PUMPBOT_MARKET_API_URL) cfg.market.apiUrl = env.PUMPBOT_MARKET_API_URL;
+  if (env.PUMPBOT_MARKET_API_KEY_ENV) cfg.market.apiKeyEnv = env.PUMPBOT_MARKET_API_KEY_ENV;
   if (env.PUMPBOT_SOLANA_RPC) {
     cfg.solana.rpcUrls = env.PUMPBOT_SOLANA_RPC.split(',').map((s) => s.trim()).filter(Boolean);
   }
@@ -188,6 +252,39 @@ export function validateConfig(cfg: BotConfig): void {
     throw new Error(`slippageBps out of range (0..5000): ${cfg.defaults.slippageBps}`);
   }
   if (cfg.defaults.maxAttempts < 1) throw new Error('maxAttempts must be >= 1');
+  if (!Number.isFinite(cfg.defaults.intentDeadlineMs) || cfg.defaults.intentDeadlineMs < 1_000) {
+    throw new Error(`intentDeadlineMs must be >= 1000: ${cfg.defaults.intentDeadlineMs}`);
+  }
+  if (!Number.isFinite(cfg.defaults.staleIntentMs) || cfg.defaults.staleIntentMs < 1_000) {
+    throw new Error(`staleIntentMs must be >= 1000: ${cfg.defaults.staleIntentMs}`);
+  }
+  // `minLiquidityUsd` is enforced through the market data client. When it is
+  // enabled the trade path fails closed if the market data cannot be read.
+  if (!Number.isFinite(cfg.policy.minLiquidityUsd) || cfg.policy.minLiquidityUsd < 0) {
+    throw new Error(`minLiquidityUsd must be >= 0: ${cfg.policy.minLiquidityUsd}`);
+  }
+  for (const [key, value] of [
+    ['maxTopHolderBps', cfg.policy.maxTopHolderBps],
+    ['maxDevWalletBps', cfg.policy.maxDevWalletBps],
+    ['minPairAgeMinutes', cfg.policy.minPairAgeMinutes],
+    ['maxPairAgeMinutes', cfg.policy.maxPairAgeMinutes],
+  ] as const) {
+    if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be >= 0: ${value}`);
+  }
+  if (
+    cfg.policy.minPairAgeMinutes > 0 &&
+    cfg.policy.maxPairAgeMinutes > 0 &&
+    cfg.policy.minPairAgeMinutes > cfg.policy.maxPairAgeMinutes
+  ) {
+    throw new Error('policy.minPairAgeMinutes must not exceed policy.maxPairAgeMinutes');
+  }
+  if (!Number.isFinite(cfg.defaults.takeProfitBps) || cfg.defaults.takeProfitBps < 0) {
+    throw new Error(`takeProfitBps must be >= 0: ${cfg.defaults.takeProfitBps}`);
+  }
+  if (!Number.isFinite(cfg.defaults.stopLossBps) || cfg.defaults.stopLossBps < 0) {
+    throw new Error(`stopLossBps must be >= 0: ${cfg.defaults.stopLossBps}`);
+  }
+  if (!cfg.ledgerNamespace.trim()) throw new Error('ledgerNamespace must not be empty');
   if (!cfg.solana.rpcUrls.length) throw new Error('at least one Solana RPC url is required');
   for (const [key, chain] of Object.entries(cfg.evm)) {
     if (!chain.rpcUrls?.length) throw new Error(`chain ${key} has no rpc url`);

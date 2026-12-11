@@ -19,6 +19,8 @@ Built on the **official Pump SDKs** (`@pump-fun/pump-sdk`,
 | Solana fallback routing | Jupiter router (optional API key) |
 | EVM (BNB Chain / Base / Ethereum / Arbitrum / Polygon / Avalanche) | Uniswap-V2 & V3-style routers, native + wrapped input |
 | Automatic pool selection | real comparison — every candidate pool/router is priced and the best output wins |
+| Token discovery | `pumpbot scan` — recently listed tokens, filtered by liquidity, holder concentration, developer wallet and pair age |
+| Exit automation | `pumpbot manage` — take-profit / stop-loss sells derived from the ledger's fill history |
 | Automatic chain detection | `0x…` → EVM, base58 → Solana |
 | Buy / sell controls | `pumpbot buy` / `pumpbot sell` / interactive paste loop |
 | Amount, slippage, fees | per-trade overrides + persistent presets in the config file |
@@ -77,7 +79,7 @@ built-in defaults  →  config file  →  environment variables  →  CLI flags
 | `mode` | `dry-run` or `live` | `dry-run` |
 | `logLevel` | `debug` / `info` / `warn` / `error` | `info` |
 | `defaultEvmChain` | EVM chain used when the caller does not name one | `bsc` |
-| `solana.rpcUrls` | RPC endpoints (round-robin) | `https://api.mainnet-beta.solana.com` |
+| `solana.rpcUrls` | RPC endpoints (failover pool — a failing endpoint is skipped, the next one is used) | `https://api.mainnet-beta.solana.com` |
 | `solana.commitment` | `processed` / `confirmed` / `finalized` | `processed` |
 | `evm.<chain>.chainId` | EVM chain id | — |
 | `evm.<chain>.rpcUrls` | RPC endpoints | per chain |
@@ -92,16 +94,28 @@ built-in defaults  →  config file  →  environment variables  →  CLI flags
 | `defaults.slippageBps` | slippage in basis points (500 = 5 %) | `500` |
 | `defaults.maxAttempts` | attempts per intent | `3` |
 | `defaults.retryDelayMs` | base retry back-off (× attempt number) | `400` |
-| `defaults.duplicateWindowMs` | window in which a second buy of the same token is refused | `60000` |
+| `defaults.duplicateWindowMs` | window in which a second trade of the same token and side is refused | `60000` |
 | `defaults.confirmTimeoutMs` | how long to wait for a confirmation | `60000` |
+| `defaults.intentDeadlineMs` | hard deadline for one intent; an expired intent is never signed or broadcast | `120000` |
+| `defaults.staleIntentMs` | after this age an unfinished intent is reclaimed (unsent → `failed`, sent → `unknown`) | `600000` |
 | `defaults.solanaComputeUnitPriceMicroLamports` | Solana priority fee | `100000` |
 | `defaults.evmMaxPriorityFeeGwei` / `evmMaxFeeGwei` / `evmGasMultiplier` | EIP-1559 fees | `0.5` / unset / `1.3` |
 | `defaults.jupiterApiKeyEnv` | env var with a Jupiter key (optional) | `JUPITER_API_KEY` |
 | `policy.maxBuyPerTokenNative` | hard cap per token per buy | `"1"` |
 | `policy.minLiquidityUsd` | skip pools below this liquidity (0 = off) | `0` |
+| `policy.maxTopHolderBps` | largest share of the supply one wallet may hold (2000 = 20 %; 0 = off) | `0` |
+| `policy.maxDevWalletBps` | largest share the developer/creator wallet may hold (0 = off) | `0` |
+| `policy.minPairAgeMinutes` | skip pools younger than this (0 = off) | `0` |
+| `policy.maxPairAgeMinutes` | skip pools older than this (0 = off) | `0` |
 | `policy.allowMints` / `denyMints` | trade allow/deny lists | empty |
 | `policy.maxOpenIntents` | concurrent open intents per token | `1` |
+| `defaults.takeProfitBps` | take-profit threshold for `manage` (3000 = +30 %; 0 = off) | `0` |
+| `defaults.stopLossBps` | stop-loss threshold for `manage` (2000 = -20 %; 0 = off) | `0` |
+| `market.apiUrl` | market data API (DexScreener compatible) | `https://api.dexscreener.com` |
+| `market.apiKeyEnv` | env var with a market data API key (optional) | `PUMPBOT_MARKET_API_KEY` |
+| `market.nativeReferences` | per chain `{base: wrapped native, quote: stablecoin}` used to price the native coin in USD | built-in |
 | `ledgerPath` | SQLite ledger location | `.pumpbot/ledger.db` |
+| `ledgerNamespace` | namespace inside the ledger file (see §10) | `"default"` |
 
 ### Environment variables
 
@@ -110,6 +124,9 @@ built-in defaults  →  config file  →  environment variables  →  CLI flags
 | `PUMPBOT_MODE` | `live` / `dry-run` |
 | `PUMPBOT_CONFIG` | alternative config path |
 | `PUMPBOT_LEDGER` | alternative ledger path |
+| `PUMPBOT_LEDGER_NS` | ledger namespace (isolate several bot instances in one file) |
+| `PUMPBOT_MARKET_API_URL` | alternative market data endpoint |
+| `PUMPBOT_MARKET_API_KEY_ENV` | name of the env var holding the market data API key |
 | `PUMPBOT_SOLANA_RPC` | comma-separated Solana RPCs |
 | `PUMPBOT_EVM_RPC` | comma-separated RPCs for the default EVM chain |
 | `PUMPBOT_SLIPPAGE_BPS`, `PUMPBOT_AMOUNT`, `PUMPBOT_MAX_ATTEMPTS` | preset overrides |
@@ -152,38 +169,202 @@ npm start
 npm start -- buy 0xTokenAddress 0.05 --chain bsc --slippage 300
 npm start -- buy 0xTokenAddress 0.05 --live        # broadcast for real
 npm start -- sell 0xTokenAddress 1000 --live        # sell 1000 token units
+npm start -- sell 0xTokenAddress --all             # sell the whole token position
 
 # inspect
 npm start -- status --limit 20      # recent intents from the ledger
 npm start -- wallet --chain solana  # address + native balance
 npm start -- config                 # effective config, secrets redacted
+
+# discovery: recent tokens + entry-filter verdict
+npm start -- scan --chain solana --limit 20
+npm start -- scan --chain bsc --json
+
+# exits: take profit / stop loss, driven by the ledger's fill history
+npm start -- manage --take-profit 3000 --stop-loss 2000            # dry run
+npm start -- manage --take-profit 3000 --stop-loss 2000 --live     # broadcast
+npm start -- manage --token <mint> --json                          # one token only
 ```
 
 CLI flags: `--chain`, `--slippage` (bps), `--amount`, `--live`, `--dry-run`,
-`--force` (override the duplicate guard), `--config <path>`, `--limit`.
+`--force` (override the duplicate guard), `--config <path>`, `--limit`,
+`--json` (`scan`, `manage`), `--decimals <n>` (sell), `--all` (sell whole
+position), `--take-profit <bps>`, `--stop-loss <bps>`, `--token <address>`.
+
+### Amount units — buy vs. sell
+
+The amount means **different things per side**, and the bot rejects anything
+that does not fit:
+
+| Side | Amount unit | Example |
+|---|---|---|
+| `buy` | native coin (BNB / ETH / SOL) | `buy 0xToken 0.05` → spend 0.05 BNB |
+| `sell` | **token** units | `sell 0xToken 1000` → sell 1000 tokens |
+
+A `sell` without an amount and without `--all` is a usage error (exit code 1)
+— it can never silently mean "sell everything". `--all` sells the entire token
+balance that the chain reports. If the token's decimals are unknown to the
+chain adapter, pass `--decimals <n>` explicitly; a non-integer value is
+rejected. Selling more than the actual balance is refused before signing.
+
+### Token discovery — `pumpbot scan`
+
+`scan` lists recently created tokens on a chain and applies the entry filters to
+each of them:
+
+```bash
+npm start -- scan --chain solana --limit 20
+npm start -- scan --chain bsc --limit 50 --json
+```
+
+The output lists each candidate with its price, liquidity, pool age and the
+verdict of every individual check (`pass` / `fail` / `unknown`), followed by the
+number of candidates that passed.
+
+The filters are configured under `policy`:
+
+| Filter | Meaning |
+|---|---|
+| `minLiquidityUsd` | skip pools whose liquidity is below this value |
+| `maxTopHolderBps` | skip tokens where the largest wallet holds more than this share of the supply |
+| `maxDevWalletBps` | skip tokens where the developer/creator wallet holds more than this share |
+| `minPairAgeMinutes` / `maxPairAgeMinutes` | skip pools that are too young or too old |
+
+**The same filters gate a real buy.** They are evaluated in the buy path
+*before anything is signed*, so a token that `scan` rejects can never be
+bought by accident — the scanner is not just a report, it is the same gate the
+trade path uses.
+
+**A missing number is not a pass.** Each check has three states: `pass`,
+`fail` and `unknown`. If the market data source or the holder source cannot
+answer, the check is `unknown` and the trade is **refused**
+(`cannot verify, refusing to trade`). A filter that silently passes when its
+data source is down is worse than no filter at all.
+
+Filters that are set to `0` are switched off entirely — with every filter off,
+the bot never contacts the market data service at all.
+
+### Exits — `pumpbot manage`
+
+`manage` closes positions when they hit a profit or loss threshold. The open
+position and the entry price come from the **ledger's confirmed fills**, not
+from a separate state file, so the entry price is exact:
+
+```
+entry price = native coin paid ÷ tokens received
+```
+
+The current price is read from the market data source and converted into the
+chain's native coin (`priceUsd ÷ nativePriceUsd`), so the comparison stays
+apples-to-apples even when the native coin itself has moved since the entry.
+
+```bash
+npm start -- manage --take-profit 3000 --stop-loss 2000            # dry run
+npm start -- manage --take-profit 3000 --stop-loss 2000 --live     # broadcast
+npm start -- manage --token <mint> --json                          # one token only
+```
+
+- `--take-profit` / `--stop-loss` are in basis points (`3000` = +30 %,
+  `2000` = −20 %). `0` switches that threshold off; the defaults come from
+  `defaults.takeProfitBps` / `defaults.stopLossBps`.
+- **Dry-run by default.** Without `--live` the run only reports what it
+  *would* sell; nothing is broadcast.
+- **No price → no sale.** If the price cannot be read, the position is
+  reported as `no-price` and is left alone. Acting on a missing price is how
+  bots sell at the worst possible moment.
+- The sell goes through the **regular trade path**, so it inherits every
+  safety mechanism: policy checks, the balance read before signing, the
+  slippage floor, the duplicate guard and the unknown-fill protection.
+- A fully sold position disappears from the ledger's position list — the
+  position *is* the fill history.
+
+### Running it as a night watch
+
+`scan` and `manage` are read-mostly and can be run from a scheduler. On
+Windows, a repeating task is the simplest option:
+
+```powershell
+# every 5 minutes: refresh the candidate list
+$action = New-ScheduledTaskAction -Execute "npm.cmd" -Argument "start -- scan --chain solana --limit 20" -WorkingDirectory "C:\path\to\pumpbot"
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName "pumpbot-scan" -Action $action -Trigger $trigger
+```
+
+The same works with `manage --live` for the exit logic, but note that a
+`--live` run needs the keystore password: set `PUMPBOT_KEYSTORE_PASSWORD` in
+the environment of the scheduled task, otherwise the run stops at the
+password prompt.
+
+### Ledger namespaces — several bots, one file
+
+Two bots (a scanner and a trader, or two strategies) can share a single
+ledger file without interfering with each other. Every row carries a
+namespace (`ns`) and every idempotency key is prefixed with it
+(`<ns>:<key>`), so intents, fills, positions and duplicate guards are scoped
+per namespace:
+
+```json
+{ "ledgerPath": ".pumpbot/ledger.db", "ledgerNamespace": "scanner" }
+```
+
+```bash
+set PUMPBOT_LEDGER_NS=trader
+```
+
+The namespace can be set in the config file (`ledgerNamespace`) or per process
+via `PUMPBOT_LEDGER_NS`. An existing ledger file is migrated automatically:
+the `ns` column is added, the rows that were there before are assigned to the
+`default` namespace, and their idempotency keys are rewritten to
+`default:<key>` so they stay reachable and keep their idempotency
+protection.
 
 ### How the trade path works
 
 1. **Detect chain** from the address shape.
-2. **Policy gate** — allow/deny list, per-token buy cap.
-3. **Idempotency** — `sha256(chain|token|side|amount|slippage|time-bucket)`
+2. **Policy gate** — allow/deny list, per-token buy cap checked against the
+   *resolved* amount (an omitted amount is checked against the default, not
+   skipped).
+3. **Entry filters** — liquidity, holder concentration, developer wallet and
+   pool age are evaluated *before anything is signed*. A failed check and a
+   check that cannot answer are both a refusal (see the `scan` section).
+4. **Idempotency** — `sha256(chain|token|side|amount|slippage|time-bucket)`
    is written to the ledger with a UNIQUE index; an identical intent is never
-   created twice.
-4. **Duplicate guard** — a recent *buy* of the same token inside
-   `duplicateWindowMs` blocks the trade (survives restarts).
-5. **Open-intent guard** — at most `policy.maxOpenIntents` live intents per token.
-6. **Quote** — every candidate pool is priced; the best output wins.
-7. **Build → sign → submit → confirm**, with retries.
+   created twice. Dry runs use their own key namespace (`dry-run:<key>`) so a
+   simulation never burns the idempotency key of the next live trade.
+5. **Duplicate guard** — a recent trade of the same token **and the same side**
+   inside `duplicateWindowMs` blocks the trade (survives restarts). A recent
+   *buy* never blocks a *sell* and vice versa.
+6. **Open-intent guard** — at most `policy.maxOpenIntents` live intents per
+   token; intents that went stale (older than `defaults.staleIntentMs`) do not
+   count and are reclaimed instead of blocking the token forever.
+7. **Quote** — every candidate pool is priced; the best output wins.
+8. **Balance check (fail-closed)** — the native balance is read *before*
+   signing. If it cannot be read, the trade is aborted; nothing is signed and
+   nothing is broadcast.
+9. **Build → sign → submit → confirm**, with retries. The intent deadline
+   (`defaults.intentDeadlineMs`) is refreshed on every attempt and checked
+   *before* broadcasting, so an expired intent never reaches the chain.
 
 ### Pool selection
 
-- **Solana**: bonding curve first (Pump program), then the canonical PumpSwap
-  pool, then Jupiter as fallback. Each candidate is priced with the SDK's own
-  quote math and the best expected output wins.
+- **Solana**: the bonding curve (Pump program), the canonical PumpSwap pool and
+  Jupiter are quoted **in parallel**, and the venue with the largest expected
+  output wins — a real comparison, not a fixed priority order. If one venue
+  cannot price the trade it is skipped (with its reason kept for the log); if
+  every venue fails, the error names *all* the reasons instead of swallowing
+  them.
+- **Solana RPCs**: `solana.rpcUrls` is a failover pool. A failing endpoint is
+  put on a short cool-down and the next endpoint is used; if all of them fail,
+  the error lists every endpoint and its reason.
 - **EVM**: each configured router (and each V3 fee tier) is priced by
   **simulating the router call with `eth_call`** — a real comparison of real
   outputs, not a third-party quote API. The simulation is also the slippage
   floor, so the minimum received amount comes from the chain itself.
+- **EVM sells**: the plan is `approve(WETH) → swap(minOut = quoted − slippage) →
+  unwrap(minOut)`; the minimum output is never `0`, and a reverted transaction
+  is reported as *not confirmed* instead of a successful sell.
+- **EVM buys**: the router call is first simulated as a direct native payment;
+  if that path is unavailable the bot falls back to `wrap → approve → swap`.
 
 ### Fee handling
 
@@ -202,6 +383,22 @@ expect percent). Native decimals are per-chain (SOL = 9, EVM = per config).
    the transaction had already landed, the token balance has moved; the bot
    records the fill and **does not re-broadcast**. This is the case that
    "retry on timeout" usually double-buys.
+
+### Intent states and the “unknown” case
+
+`created → quoted → signed → submitted → confirmed`, plus `failed`, `dry-run`
+and `unknown`.
+
+- A transaction that **landed but whose confirmation was lost** is written back
+  as `confirmed` — it never stays in `submitted`.
+- If the fill state cannot be determined (RPC timeout after broadcast), the
+  intent is parked as `unknown`. An unknown intent is **not** retried (that is
+  what causes double-buys) but it also does not lock the token forever: it is
+  excluded from the open-intent count and reclaimed after
+  `defaults.staleIntentMs`.
+- Intents left behind by a crashed process are reclaimed on the next run:
+  unsent ones (`created`/`quoted`/`signed`) become `failed`, sent ones become
+  `unknown`.
 
 ## 7. Security notes
 
@@ -273,22 +470,32 @@ numbers.
 ## 9. Tests
 
 ```bash
-npm test        # 44 unit tests (node:test)
+npm test        # 100 unit tests (node:test)
 ```
 
 Coverage: decimal/slippage maths, base58, encrypted keystore (round-trip, wrong
 password, tampered ciphertext, no plaintext on disk), logger redaction,
-ledger semantics (idempotency, fills, duplicate guard, open-intent count),
-config loading/validation, and the executor's retry/duplicate behaviour
-(same-trade-twice, landed-but-unconfirmed, retry-until-max, dry-run).
+ledger semantics (idempotency, fills, side-aware duplicate guard, open-intent
+count, stale-intent reclaim, namespaces), config loading/validation, the
+executor's retry/duplicate behaviour (same-trade-twice, landed-but-unconfirmed,
+retry-until-max, dry-run, fail-closed balance, unknown-fill parking), the
+policy gate (buy cap on the resolved amount, allow/deny lists), the EVM adapter
+(simulation inputs, slippage floor, approve/unwrap plan, revert detection,
+nonce sequence, deadline, dry-run vs. live `prepare()`) and the Solana adapter
+(best venue wins, per-venue failure reporting, RPC failover, deadline), the
+market data client (404 vs. error, transport-failure reporting, native price
+conversion), the entry filters
+(liquidity, holder concentration, developer wallet, pool age — pass / fail /
+unknown), the scanner, and the position manager (entry price from fills,
+take-profit / stop-loss, no-price protection, dry run).
 
 ## 10. Project layout
 
 ```
 src/
-  cli.ts                 CLI entry point (interactive loop, buy/sell/status/wallet/config)
+  cli.ts                 CLI entry point (interactive loop, buy/sell/scan/manage/status/wallet/config)
   config.ts              config model, defaults, env overrides, validation
-  db.ts                  SQLite ledger (intents / attempts / fills)
+  db.ts                  SQLite ledger (intents / attempts / fills, namespaced)
   logger.ts              structured logger with secret redaction
   types.ts               shared types
   security/keystore.ts   scrypt + AES-256-GCM keystore
@@ -296,9 +503,14 @@ src/
     adapter.ts           ChainAdapter interface
     evm/                 chain registry, EVM adapter (V2/V3 routers), wallet
     solana/              Solana adapter (curve / PumpSwap / Jupiter), wallet
+    market/
+      marketData.ts      market data client (DexScreener-compatible), token metrics, native price
+      holders.ts         holder data source, concentration analysis (Solana)
   engine/
     executor.ts          idempotency, duplicate guard, retry loop, fill detection
-    router.ts            chain detection, policy gate, trade orchestration
+    router.ts            chain detection, policy gate, entry filters, trade orchestration
+    scan.ts              candidate discovery and the entry filters
+    manage.ts            take-profit / stop-loss position manager
   bench/                 mock RPC, fixtures, benchmark harness
   util/                  decimal maths, base58
   test/                  unit tests
@@ -317,3 +529,37 @@ src/
   adapters build the sell call but the flow is not as exercised as the buy path.
 - Jupiter is used as a *quote/routing fallback* on Solana; it needs network
   access and benefits from an API key.
+- **The market data source is a third-party index, not the chain.** Liquidity,
+  price and pool age come from a DexScreener-compatible API. It is a *view* of
+  the market, not ground truth: a token can be filtered out because the index
+  has no pair for it yet, and the index can lag behind the chain. Point
+  `market.apiUrl` at your own data source if you need something else.
+- **Holder concentration is Solana-only.** There is no EVM holder indexer
+  wired in, so `maxTopHolderBps` / `maxDevWalletBps` on an EVM chain always
+  evaluate to `unknown`. Because unknown checks are a refusal, enabling them
+  on an EVM chain **blocks every EVM buy**. Keep them `0` for EVM chains.
+- **The top-holder figure is a lower bound.** Solana's
+  `getTokenLargestAccounts` returns *token accounts*, not owner wallets, so
+  several accounts of the same wallet look like several holders. Pool and
+  curve accounts are excluded (via the DexScreener pair address and the pump
+  bonding-curve PDA), but an incomplete exclusion inflates the reported
+  concentration.
+- **`scan` depends on a "recent token profiles" endpoint.** The candidate list
+  comes from the market provider's latest-token-profiles feed and is filtered
+  by chain only — the provider decides the order, not the bot. It is a
+  discovery feed, not a guaranteed "newly created" list.
+- **The market data paths were never exercised against the live API.** The
+  tests use an injected stub, because the development sandbox has no access
+  to the public endpoints. Run `pumpbot scan --chain solana` and
+  `pumpbot manage --take-profit 3000 --stop-loss 2000` on your own machine
+  before trusting the live numbers.
+- **Dry-run EVM selling depends on `stateDiff` support.** The dry-run path
+  probes the token allowance with a state-override `eth_call`, which needs a
+  geth ≥ 1.11 style node. Public BSC endpoints often do not support it; the V2
+  router path falls back to the `getAmountsOut` view instead, but V3 has no
+  equivalent view, so a dry-run V3 sell can still fail to price on such nodes.
+- **Live EVM behaviour is only asserted against stubs.** The EVM tests use a
+  fake provider: the real semantics of `exactInputSingle` being payable and
+  the WETH-approval requirement were *not* verified against a node. Run a
+  small `--live` round-trip on your own machine before trusting it with
+  meaningful size.

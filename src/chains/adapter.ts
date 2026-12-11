@@ -16,6 +16,11 @@ export type TxPlan =
       to: string;
       data: string;
       value: bigint;
+      /**
+       * Set when the call pulls tokens and therefore needs an ERC-20
+       * allowance (owner -> spender) to exist.
+       */
+      allowance?: { token: string; amount: bigint };
     }
   | {
       chain: 'solana';
@@ -54,6 +59,21 @@ export interface ChainAdapter {
 
   nativeBalance(): Promise<bigint>;
   tokenBalance(tokenAddress: string): Promise<bigint>;
+
+  /**
+   * Decimals of a token contract/mint. Used to interpret sell amounts, which
+   * are denominated in token units, not native units.
+   */
+  tokenDecimals?(tokenAddress: string): Promise<number>;
+
+  /**
+   * Optional preparatory step that runs before quoting.
+   *
+   * Some routes cannot be priced before an on-chain permission exists (an
+   * ERC-20 allowance, for example). Implementations may broadcast such a
+   * preparatory transaction here — but never in dry-run mode.
+   */
+  prepare?(params: SwapParams): Promise<void>;
 
   /** Find the best available pool and price the trade. */
   quote(params: SwapParams): Promise<Quote>;

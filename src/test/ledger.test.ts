@@ -97,3 +97,60 @@ test('open intents are counted per token and chain', () => {
   assert.equal(ledger.countOpenIntents('bsc', '0xtoken'), 1);
   ledger.close();
 });
+
+test('open intents that went stale are not counted', () => {
+  const ledger = new Ledger(':memory:');
+  ledger.upsertIntent(
+    intent('id-old', 'key-old', { createdAt: Date.now() - 2 * 60 * 60_000 }),
+  );
+  assert.equal(ledger.countOpenIntents('bsc', '0xtoken', 10 * 60_000), 0);
+  assert.equal(ledger.countOpenIntents('bsc', '0xtoken', 10 * 60 * 60_000), 1);
+  ledger.close();
+});
+
+test('stale intents are reclaimed: unsent becomes failed, sent becomes unknown', () => {
+  const ledger = new Ledger(':memory:');
+  const old = Date.now() - 2 * 60 * 60_000;
+  ledger.upsertIntent(intent('id-created', 'key-created', { createdAt: old }));
+  ledger.upsertIntent(
+    intent('id-submitted', 'key-submitted', { status: 'submitted', createdAt: old }),
+  );
+
+  const reaped = ledger.reapStaleIntents('bsc', '0xtoken', 10 * 60_000);
+  assert.equal(reaped.length, 2);
+  assert.equal(ledger.getIntent('id-created')?.status, 'failed');
+  assert.equal(ledger.getIntent('id-submitted')?.status, 'unknown');
+  assert.equal(reaped.find((r) => r.id === 'id-submitted')?.wasSubmitted, true);
+  assert.equal(reaped.find((r) => r.id === 'id-created')?.wasSubmitted, false);
+  // The reclaimed intents no longer block the token.
+  assert.equal(ledger.countOpenIntents('bsc', '0xtoken', 10 * 60_000), 0);
+  ledger.close();
+});
+
+test('the duplicate guard is side aware even when a newer fill has the other side', () => {
+  const ledger = new Ledger(':memory:');
+  ledger.recordFill({
+    intentId: 'id-sell',
+    chain: 'bsc',
+    token: '0xtoken',
+    side: 'sell',
+    amount: '1000',
+    outAmount: '2000',
+    txSignature: '0xsell',
+    createdAt: Date.now() - 1_000,
+  });
+  ledger.recordFill({
+    intentId: 'id-buy',
+    chain: 'bsc',
+    token: '0xtoken',
+    side: 'buy',
+    amount: '1000',
+    outAmount: '2000',
+    txSignature: '0xbuy',
+    createdAt: Date.now(),
+  });
+  assert.equal(ledger.hasRecentFill('bsc', '0xtoken', 60_000, 'sell'), true);
+  assert.equal(ledger.hasRecentFill('bsc', '0xtoken', 60_000, 'buy'), true);
+  assert.equal(ledger.hasRecentFill('bsc', '0xtoken', 60_000, 'other' as never), false);
+  ledger.close();
+});
