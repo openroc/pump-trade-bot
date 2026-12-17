@@ -175,10 +175,10 @@ export class DexScreenerClient implements MarketDataClient {
   }
 
   async getTokenMetrics(chain: string, address: string): Promise<TokenMetrics | null> {
-    const pairs = (await this.getJson(
+    const pairs = asPairs(await this.getJson(
       `${this.baseUrl}/latest/dex/tokens/${encodeURIComponent(address)}`,
-    )) as DexPair[] | null;
-    if (!Array.isArray(pairs) || pairs.length === 0) return null;
+    ));
+    if (!pairs || pairs.length === 0) return null;
     const usable = pairs.filter((p) => !p.chainId || p.chainId === chain);
     if (usable.length === 0) return null;
     // The token may be listed on several pools: the deepest one is the one
@@ -195,10 +195,10 @@ export class DexScreenerClient implements MarketDataClient {
     const ref = this.references[chain];
     let value: number | null = null;
     if (ref) {
-      const pairs = (await this.getJson(
+      const pairs = asPairs(await this.getJson(
         `${this.baseUrl}/tokens/v1/${chain}/${ref.base},${ref.quote}`,
-      )) as DexPair[] | null;
-      const pair = Array.isArray(pairs)
+      ));
+      const pair = pairs
         ? pairs.find((p) => (p.baseToken?.address ?? '').toLowerCase() === ref.base.toLowerCase())
         : undefined;
       const price = pair ? Number(pair.priceUsd) : NaN;
@@ -272,4 +272,19 @@ function numOrUndefined(v: unknown): number | undefined {
   if (v === undefined || v === null) return undefined;
   const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * DexScreener answers with a bare array on the `/tokens/v1/...` endpoint but
+ * with a `{ schemaVersion, pairs: [...] }` envelope on the `/latest/...`
+ * endpoints. Accept both shapes: silently reading the wrong one would make
+ * every price look "unknown" instead of failing loudly.
+ */
+function asPairs(value: unknown): DexPair[] | null {
+  if (Array.isArray(value)) return value as DexPair[];
+  if (value && typeof value === 'object') {
+    const pairs = (value as { pairs?: unknown }).pairs;
+    if (Array.isArray(pairs)) return pairs as DexPair[];
+  }
+  return null;
 }

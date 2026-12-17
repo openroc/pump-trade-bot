@@ -566,7 +566,11 @@ export class SolanaChainAdapter implements ChainAdapter {
       amount: params.amount,
       slippageBps: params.slippageBps,
     });
-    if (!q) return null;
+    if (!q) {
+      // A missing route is an answer, but the operator still deserves to know
+      // *why* the venue could not price the trade.
+      throw new Error(this.jupiter.lastError ?? 'no route');
+    }
     const expectedOut = BigInt(q.outAmount);
     return {
       venue: 'jupiter',

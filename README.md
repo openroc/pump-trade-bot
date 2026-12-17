@@ -375,7 +375,9 @@ protection.
   output wins — a real comparison, not a fixed priority order. If one venue
   cannot price the trade it is skipped (with its reason kept for the log); if
   every venue fails, the error names *all* the reasons instead of swallowing
-  them.
+  them. Jupiter reports the underlying cause as well (a `fetch failed` is
+  followed by what actually went wrong, e.g. a TLS handshake that never
+  finished).
 - **Solana RPCs**: `solana.rpcUrls` is a failover pool. A failing endpoint is
   put on a short cool-down and the next endpoint is used; if all of them fail,
   the error lists every endpoint and its reason.
@@ -498,7 +500,7 @@ numbers.
 ## 9. Tests
 
 ```bash
-npm test        # 111 unit tests (node:test)
+npm test        # 117 unit tests (node:test)
 ```
 
 Coverage: decimal/slippage maths, base58, encrypted keystore (round-trip, wrong
@@ -577,11 +579,15 @@ src/
   comes from the market provider's latest-token-profiles feed and is filtered
   by chain only — the provider decides the order, not the bot. It is a
   discovery feed, not a guaranteed "newly created" list.
-- **The market data paths were never exercised against the live API.** The
-  tests use an injected stub, because the development sandbox has no access
-  to the public endpoints. Run `pumpbot scan --chain solana` and
-  `pumpbot manage --take-profit 3000 --stop-loss 2000` on your own machine
-  before trusting the live numbers.
+- **The market data paths are verified against the live API only on Solana.**
+  The Solana side was exercised end to end through an HTTP proxy (real token
+  metrics, real prices, a real dry-run buy quote and a real `manage` take-profit
+  decision); the EVM side is still stub-only. Note that the provider answers the
+  `/latest/dex/...` endpoints with a `{ schemaVersion, pairs: [...] }` envelope
+  while `/tokens/v1/...` returns a bare array — both shapes are accepted, because
+  reading only one of them silently turns every price into "unknown". Run
+  `pumpbot scan --chain solana` and `pumpbot manage --take-profit 3000
+  --stop-loss 2000` on your own machine before trusting the live numbers.
 - **Dry-run EVM selling depends on `stateDiff` support.** The dry-run path
   probes the token allowance with a state-override `eth_call`, which needs a
   geth ≥ 1.11 style node. Public BSC endpoints often do not support it; the V2

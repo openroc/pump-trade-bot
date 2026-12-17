@@ -83,6 +83,54 @@ test('a token without a pair has no metrics', async () => {
   assert.equal(await client.getTokenMetrics('solana', 'NOPE'), null);
 });
 
+test('the { pairs: [...] } envelope of the /latest endpoints is understood', async () => {
+  // DexScreener answers the /latest/dex/... endpoints with an envelope while
+  // /tokens/v1/... still returns a bare array. Reading only one of the two
+  // shapes makes every real price look unknown.
+  const client = new DexScreenerClient({
+    fetchImpl: stubFetch({
+      'latest/dex/tokens/TOKEN': {
+        schemaVersion: '1.0.0',
+        pairs: [
+          {
+            chainId: 'solana',
+            dexId: 'pumpswap',
+            pairAddress: 'POOL1',
+            baseToken: { address: 'TOKEN' },
+            priceUsd: '0.5',
+            liquidity: { usd: 1000 },
+          },
+          {
+            chainId: 'solana',
+            dexId: 'raydium',
+            pairAddress: 'POOL2',
+            baseToken: { address: 'TOKEN' },
+            priceUsd: '0.4',
+            liquidity: { usd: 50_000 },
+          },
+        ],
+      },
+      'tokens/v1/solana/': {
+        schemaVersion: '1.0.0',
+        pairs: [
+          {
+            chainId: 'solana',
+            baseToken: { address: 'So11111111111111111111111111111111111111112' },
+            priceUsd: '150',
+          },
+        ],
+      },
+    }),
+  });
+
+  const metrics = await client.getTokenMetrics('solana', 'TOKEN');
+  assert.equal(metrics?.pairAddress, 'POOL2');
+  assert.equal(metrics?.priceUsd, 0.4);
+  assert.equal(metrics?.liquidityUsd, 50_000);
+
+  assert.equal(await client.nativePriceUsd('solana'), 150);
+});
+
 test('the native coin price comes from the reference pair', async () => {
   const client = new DexScreenerClient({
     fetchImpl: stubFetch({

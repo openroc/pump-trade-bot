@@ -26,17 +26,31 @@ export interface JupiterRouterOptions {
   /** Per-request timeout in ms. */
   timeoutMs?: number;
   baseUrl?: string;
+  /** Injectable `fetch`, so the failure handling can be tested offline. */
+  fetchImpl?: typeof fetch;
 }
 
 export class JupiterRouter {
   private apiKey?: string;
   private timeoutMs: number;
   private baseUrl: string;
+  private fetchImpl: typeof fetch;
+
+  /**
+   * Why the last quote attempt failed.
+   *
+   * The quote itself still degrades to `null` (a missing route is an ordinary
+   * answer), but the *reason* has to survive: without it the caller cannot
+   * tell "this token has no jupiter route" from "the jupiter API was
+   * unreachable", and the error it reports to the operator says nothing.
+   */
+  lastError?: string;
 
   constructor(opts: JupiterRouterOptions = {}) {
     this.apiKey = opts.apiKey;
     this.timeoutMs = opts.timeoutMs ?? 4000;
     this.baseUrl = opts.baseUrl ?? QUOTE_BASE;
+    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   }
 
   private headers(): Record<string, string> {
@@ -60,14 +74,33 @@ export class JupiterRouter {
     url.searchParams.set('maxAccounts', '32');
 
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, this.timeoutMs);
+    this.lastError = undefined;
     try {
-      const res = await fetch(url, { headers: this.headers(), signal: ctrl.signal });
-      if (!res.ok) return null;
+      const res = await this.fetchImpl(url, { headers: this.headers(), signal: ctrl.signal });
+      if (!res.ok) {
+        this.lastError = `quote request failed (HTTP ${res.status})`;
+        return null;
+      }
       const json = (await res.json()) as JupiterQuote & { error?: string };
-      if (!json || json.error || !json.outAmount) return null;
+      if (json?.error) {
+        this.lastError = `the api refused the quote: ${json.error}`;
+        return null;
+      }
+      if (!json || !json.outAmount) {
+        this.lastError = 'the quote carries no output amount';
+        return null;
+      }
       return json;
-    } catch {
+    } catch (err) {
+      const reason = describeError(err);
+      this.lastError = timedOut
+        ? `the request timed out after ${this.timeoutMs} ms (${reason})`
+        : `the request failed (${reason})`;
       return null;
     } finally {
       clearTimeout(timer);
@@ -112,6 +145,28 @@ export class JupiterRouter {
 
 export function isJupiterInstruction(ix: TransactionInstruction): boolean {
   return !!ix.programId && ix.programId.toBase58().length > 0;
+}
+
+/**
+ * The reason of a failed request, including the cause.
+ *
+ * `fetch` reports almost every transport problem as "fetch failed"; the real
+ * reason (a closed socket, a TLS handshake that never finished) is in the
+ * cause, and that is the part worth reading.
+ */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = err.cause;
+  if (cause instanceof Error && cause.message && cause.message !== err.message) {
+    return `${err.message}: ${cause.message}`;
+  }
+  if (cause instanceof AggregateError && cause.errors.length) {
+    const parts = cause.errors
+      .map((e) => (e instanceof Error ? e.message : String(e)))
+      .filter(Boolean);
+    if (parts.length) return `${err.message}: ${parts.join('; ')}`;
+  }
+  return err.message;
 }
 
 export function describeJupiterRoute(q: JupiterQuote): string {
