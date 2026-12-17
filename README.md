@@ -191,6 +191,26 @@ CLI flags: `--chain`, `--slippage` (bps), `--amount`, `--live`, `--dry-run`,
 `--json` (`scan`, `manage`), `--decimals <n>` (sell), `--all` (sell whole
 position), `--take-profit <bps>`, `--stop-loss <bps>`, `--token <address>`.
 
+`--live` and `--dry-run` are mutually exclusive. Passing both is a usage error
+(exit code 1) — the bot never silently picks one of them, because "the dry run
+that was supposed to be live" is the worst possible surprise. Without either
+flag the mode comes from the config file and `PUMPBOT_MODE`, and it stays
+`dry-run` unless that says otherwise.
+
+### Exit codes
+
+The CLI is meant to be driven by a scheduler, so the exit code is part of its
+contract:
+
+| Code | Meaning |
+|---|---|
+| `0` | the command did what it was asked: the trade went through, **or** it was intentionally not executed (a duplicate inside the guard window, a policy block, a dry run) |
+| `1` | the command failed: a usage error, a failed trade, unreadable market data, a failed sell in `manage` |
+
+A failed trade therefore never exits `0`. `FAILED …` on stdout with exit code
+`0` would be invisible to cron, Task Scheduler and every watchdog built on top
+of them.
+
 ### Amount units — buy vs. sell
 
 The amount means **different things per side**, and the bot rejects anything
@@ -267,8 +287,11 @@ npm start -- manage --token <mint> --json                          # one token o
 - `--take-profit` / `--stop-loss` are in basis points (`3000` = +30 %,
   `2000` = −20 %). `0` switches that threshold off; the defaults come from
   `defaults.takeProfitBps` / `defaults.stopLossBps`.
-- **Dry-run by default.** Without `--live` the run only reports what it
-  *would* sell; nothing is broadcast.
+- **Dry-run by default.** `manage` follows the same effective mode as `buy`
+  and `sell`: it only reports what it *would* sell unless the mode is live
+  (`--live`, `PUMPBOT_MODE=live` or `"mode": "live"` in the config file). When
+  the live mode comes from the config file or the environment instead of an
+  explicit `--live`, the run prints a warning before it broadcasts anything.
 - **No price → no sale.** If the price cannot be read, the position is
   reported as `no-price` and is left alone. Acting on a missing price is how
   bots sell at the worst possible moment.
@@ -402,7 +425,12 @@ and `unknown`.
 
 ## 7. Security notes
 
-- **Dry-run by default.** `live` requires `--live` or `PUMPBOT_MODE=live`.
+- **Dry-run by default.** `live` requires `--live`, `PUMPBOT_MODE=live` or
+  `"mode": "live"` in the config file.
+- **`--live` and `--dry-run` never combine.** Asking for both is a usage error
+  (exit code 1) instead of a silent choice; the same goes for a `--live` run
+  whose live mode only comes from the config file — `manage` warns about that
+  case before it broadcasts.
 - Keys are encrypted at rest (scrypt + AES-256-GCM); the password never
   touches disk.
 - The logger **redacts secrets**: hex private keys, JWTs, URL credentials and
@@ -470,7 +498,7 @@ numbers.
 ## 9. Tests
 
 ```bash
-npm test        # 100 unit tests (node:test)
+npm test        # 111 unit tests (node:test)
 ```
 
 Coverage: decimal/slippage maths, base58, encrypted keystore (round-trip, wrong
@@ -486,8 +514,9 @@ nonce sequence, deadline, dry-run vs. live `prepare()`) and the Solana adapter
 market data client (404 vs. error, transport-failure reporting, native price
 conversion), the entry filters
 (liquidity, holder concentration, developer wallet, pool age — pass / fail /
-unknown), the scanner, and the position manager (entry price from fills,
-take-profit / stop-loss, no-price protection, dry run).
+unknown), the scanner, the position manager (entry price from fills,
+take-profit / stop-loss, no-price protection, dry run) and the CLI contract
+(argument parsing, `--live` / `--dry-run` conflict, exit codes).
 
 ## 10. Project layout
 
@@ -512,7 +541,7 @@ src/
     scan.ts              candidate discovery and the entry filters
     manage.ts            take-profit / stop-loss position manager
   bench/                 mock RPC, fixtures, benchmark harness
-  util/                  decimal maths, base58
+  util/                  decimal maths, base58, CLI argument parsing, exit codes
   test/                  unit tests
 ```
 

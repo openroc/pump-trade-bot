@@ -2,17 +2,21 @@
 /**
  * pumpbot CLI.
  *
- *   pumpbot buy <mint> [amount] [--chain bsc] [--slippage 500] [--live]
+ *   pumpbot buy <mint> [amount] [--chain bsc] [--slippage 500] [--live|--dry-run]
  *   pumpbot sell <mint> [tokenAmount]
  *   pumpbot scan [--chain solana] [--limit 20] [--json]
  *                               # recent tokens + entry-filter verdict
- *   pumpbot manage [--take-profit 3000] [--stop-loss 2000] [--token <mint>] [--live]
+ *   pumpbot manage [--take-profit 3000] [--stop-loss 2000] [--token <mint>] [--live|--dry-run]
  *                               # take-profit / stop-loss exits derived from the ledger
  *   pumpbot                     # interactive: paste an address, it buys with presets
  *   pumpbot status              # recent intents from the ledger
  *   pumpbot wallet              # addresses and balances
  *   pumpbot config              # effective configuration (secrets redacted)
  *   pumpbot init-keystore --chain solana --out .pumpbot/solana.json
+ *
+ * Exit codes: 0 = the command did what it was asked (a trade that worked, or
+ * an intentional refusal such as a duplicate or a policy block), 1 = the
+ * command failed (usage error, failed trade, unreadable market data).
  */
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
@@ -32,35 +36,14 @@ import { ChainHolderAnalyzer, SolanaHolderSource } from './chains/market/holders
 import { encryptSecret } from './security/keystore.js';
 import { base58Encode, base58Decode } from './util/base58.js';
 import { formatUnits } from './util/decimal.js';
+import {
+  exitCodeForResult,
+  exitCodeForResults,
+  resolveModeFlags,
+  type Mode,
+} from './util/exit.js';
+import { parseArgs, type Args } from './util/args.js';
 import type { ExecutionEvent } from './types.js';
-
-interface Args {
-  command: string;
-  positional: string[];
-  flags: Record<string, string | boolean>;
-}
-
-function parseArgs(argv: string[]): Args {
-  const [command = 'interactive', ...rest] = argv;
-  const positional: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < rest.length; i++) {
-    const tok = rest[i];
-    if (tok.startsWith('--')) {
-      const key = tok.slice(2);
-      const next = rest[i + 1];
-      if (next && !next.startsWith('--')) {
-        flags[key] = next;
-        i++;
-      } else {
-        flags[key] = true;
-      }
-    } else {
-      positional.push(tok);
-    }
-  }
-  return { command, positional, flags };
-}
 
 function promptSecret(question: string): Promise<string> {
   const rl = createInterface({ input: stdin, output: stdout });
@@ -100,6 +83,15 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const logger = new Logger({ level: (args.flags['log-level'] as never) ?? 'info' });
 
+  // `--live` together with `--dry-run` is a usage error, checked before
+  // anything else happens: it must never be resolved by silently picking one.
+  const modeRequest = resolveModeFlags(args.flags);
+  if (modeRequest.error) {
+    console.error(modeRequest.error);
+    process.exitCode = 1;
+    return;
+  }
+
   if (args.command === 'init-keystore') {
     await initKeystore(args, logger);
     return;
@@ -107,9 +99,15 @@ async function main(): Promise<void> {
 
   const config = loadConfig({
     configPath: typeof args.flags['config'] === 'string' ? (args.flags['config'] as string) : undefined,
-    overrides: buildOverrides(args),
+    overrides: buildOverrides(args, modeRequest.mode),
   });
   logger.setLevel(config.logLevel);
+
+  // The effective mode: an explicit flag wins, otherwise the config file and
+  // the environment decide. It is passed to every trade explicitly instead of
+  // being inferred inside the engine.
+  const mode: Mode = modeRequest.mode ?? config.mode;
+  const dryRun = mode === 'dry-run';
 
   const ledger = new Ledger(resolve(config.ledgerPath), { namespace: config.ledgerNamespace });
   const market = new DexScreenerClient({
@@ -164,11 +162,16 @@ async function main(): Promise<void> {
             slippageBps:
               typeof args.flags['slippage'] === 'string' ? Number(args.flags['slippage']) : undefined,
             force: !!args.flags['force'],
-            dryRun: args.flags['live'] ? false : undefined,
+            // Passed explicitly: the mode must not depend on a config
+            // override reaching the engine by accident.
+            dryRun,
           },
           { onEvent },
         );
         printResult(result);
+        // A failed trade must be visible to the shell: exit code 0 with
+        // "FAILED" on stdout is a trap for cron jobs and watchdogs.
+        process.exitCode = exitCodeForResult(result);
         break;
       }
       case 'status': {
@@ -251,9 +254,17 @@ async function main(): Promise<void> {
           takeProfitBps,
           stopLossBps,
         });
-        const dryRun = !args.flags['live'];
+        // `manage` follows the same effective mode as the trade commands:
+        // dry-run unless the operator explicitly asked for live.
+        const manageDryRun = dryRun;
+        if (!manageDryRun && !modeRequest.mode) {
+          console.warn(
+            'warning: live mode comes from the config file / environment — sells will be broadcast; ' +
+              'pass --dry-run to simulate.',
+          );
+        }
         const outcome = await manager.run({
-          dryRun,
+          dryRun: manageDryRun,
           force: !!args.flags['force'],
           token: typeof args.flags['token'] === 'string' ? (args.flags['token'] as string) : undefined,
         });
@@ -261,7 +272,7 @@ async function main(): Promise<void> {
           console.log(
             JSON.stringify(
               {
-                dryRun,
+                dryRun: manageDryRun,
                 reports: outcome.reports,
                 results: outcome.results.map((r) => ({
                   ok: r.ok,
@@ -274,9 +285,11 @@ async function main(): Promise<void> {
               2,
             ),
           );
-          break;
+        } else {
+          printManage(outcome, manageDryRun);
         }
-        printManage(outcome, dryRun);
+        // One failed sell makes the whole run a failure.
+        process.exitCode = exitCodeForResults(outcome.results);
         break;
       }
       case 'interactive':
@@ -291,10 +304,11 @@ async function main(): Promise<void> {
   }
 }
 
-function buildOverrides(args: Args): Record<string, unknown> {
+function buildOverrides(args: Args, mode?: Mode): Record<string, unknown> {
   const o: Record<string, unknown> = {};
-  if (args.flags['live']) o.mode = 'live';
-  if (args.flags['dry-run']) o.mode = 'dry-run';
+  // The mode is set from exactly one flag (a conflict was already rejected as
+  // a usage error), so it can never be applied silently.
+  if (mode) o.mode = mode;
   if (typeof args.flags['slippage'] === 'string') o.defaults = { slippageBps: Number(args.flags['slippage']) };
   if (typeof args.flags['amount'] === 'string') o.defaults = { ...(o.defaults as object), amountNative: args.flags['amount'] };
   return o;
@@ -306,6 +320,9 @@ async function interactiveLoop(router: TradeRouter, config: BotConfig): Promise<
     `pumpbot interactive — paste a token address to buy it with presets ` +
       `(${config.defaults.amountNative} ${config.mode === 'live' ? 'LIVE' : 'DRY-RUN'}, ${config.defaults.slippageBps}bps slippage). Ctrl+C to exit.`,
   );
+  // The session keeps running after a failed trade, but the exit code still
+  // reports that at least one trade failed.
+  let failed = false;
   try {
     for (;;) {
       const answer = (await rl.question('address> ')).trim();
@@ -313,10 +330,12 @@ async function interactiveLoop(router: TradeRouter, config: BotConfig): Promise<
       if (answer === 'q' || answer === 'exit') break;
       const result = await router.trade({ address: answer, side: 'buy' }, { onEvent });
       printResult(result);
+      if (exitCodeForResult(result) !== 0) failed = true;
     }
   } finally {
     rl.close();
   }
+  if (failed) process.exitCode = 1;
 }
 
 function printResult(result: Awaited<ReturnType<TradeRouter['trade']>>): void {
